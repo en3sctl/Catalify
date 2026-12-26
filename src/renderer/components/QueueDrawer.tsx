@@ -190,11 +190,11 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
                 <>
                   <div className="px-3 pb-1 pt-1">
                     <div className="text-[10px] uppercase tracking-[0.14em] text-obsidian-400">
-                      {t('nowPlayingSection')}
+                      {t(currentItem?.pending ? 'queueSection' : 'nowPlayingSection')}
                     </div>
                   </div>
                   <CurrentRow item={currentModel} isNow={currentModel.id === nowPlayingId} />
-                  {upcomingModels.length > 0 && (
+                  {upcomingModels.length > 0 && !currentItem?.pending && (
                     <div className="mx-3 mt-3 mb-1 flex items-center gap-2">
                       <div className="flex-1 h-px bg-white/[0.06]" />
                       <span className="text-[10px] uppercase tracking-[0.14em] text-obsidian-400">

@@ -1612,42 +1612,37 @@ export async function playPlaylist(playlistId: string, startAt = 0) {
  * / "reorder" reduce to mutating `usePlayer.playbackQueue`. Manual
  * inserts are flagged `priority: true` so they survive shuffle toggles.
  */
-export async function queuePlayNext(songId: string): Promise<void> {
+async function queueInsert(songId: string, place: 'next' | 'later'): Promise<void> {
   if (!songId || /^i\./i.test(songId)) return
   try {
     const { usePlayer } = await import('../store/player')
-    const cur = usePlayer.getState().playbackQueue
-    // Splice at index 1 — right after the current track. Dedupe against
-    // existing entries (excluding current) so re-adding doesn't stack.
-    const head = cur[0]
-    const tail = cur.slice(1).filter((it) => it.id !== songId)
-    const nextQueue = head
-      ? [head, { id: songId, priority: true }, ...tail]
-      : [{ id: songId, priority: true }]
-    usePlayer.setState({ playbackQueue: nextQueue })
+    const { playbackQueue: cur, nowPlaying } = usePlayer.getState()
+    // Index 0 must be the playing track. A station leaves the queue empty
+    // while it plays, so take the head from nowPlaying — otherwise the added
+    // song lands in the "current" slot and is dropped on the next track.
+    const waiting = !!cur[0]?.pending
+    const head = waiting ? undefined : cur[0] ?? (nowPlaying ? { id: nowPlaying.id } : undefined)
+    // Dedupe against upcoming entries so re-adding moves instead of stacking.
+    const rest = (waiting ? cur : cur.slice(1))
+      .filter((it) => it.id !== songId)
+      .map((it) => (it.pending ? { ...it, pending: undefined } : it))
+    // "Later" = behind what the user already added, ahead of the source list.
+    // Same order buildQueue uses, so a shuffle toggle doesn't move it.
+    const firstOther = rest.findIndex((it) => !it.priority)
+    const at = place === 'next' ? 0 : firstOther < 0 ? rest.length : firstOther
+    const upcoming = [...rest.slice(0, at), { id: songId, priority: true }, ...rest.slice(at)]
+    usePlayer.setState({
+      playbackQueue: head
+        ? [head, ...upcoming]
+        : [{ ...upcoming[0], pending: true }, ...upcoming.slice(1)],
+    })
   } catch (err) {
-    console.warn('[queuePlayNext] failed', err)
+    console.warn('[queueInsert] failed', err)
   }
 }
 
-export async function queuePlayLater(songId: string): Promise<void> {
-  if (!songId || /^i\./i.test(songId)) return
-  try {
-    const { usePlayer } = await import('../store/player')
-    const cur = usePlayer.getState().playbackQueue
-    const head = cur[0]
-    const tail = cur.slice(1).filter((it) => it.id !== songId)
-    // "Play last" means after the user's own list, not after Autoplay.
-    const autoAt = tail.findIndex((it) => it.auto)
-    const cut = autoAt < 0 ? tail.length : autoAt
-    const nextQueue = head
-      ? [head, ...tail.slice(0, cut), { id: songId, priority: true }, ...tail.slice(cut)]
-      : [{ id: songId, priority: true }]
-    usePlayer.setState({ playbackQueue: nextQueue })
-  } catch (err) {
-    console.warn('[queuePlayLater] failed', err)
-  }
-}
+export const queuePlayNext = (songId: string) => queueInsert(songId, 'next')
+export const queuePlayLater = (songId: string) => queueInsert(songId, 'later')
 
 /**
  * Remove a track from the upcoming queue (indices ≥ 1). The currently

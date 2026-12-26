@@ -36,11 +36,14 @@ export interface NowPlayingItem {
  * (kept as a block right after the current track) and can't be wiped by
  * a re-shuffle of the source pool. `auto: true` marks an Autoplay (∞)
  * track; those always stay behind everything the user picked.
+ * `pending: true` is only ever on index 0: queued while nothing was playing,
+ * so it still has to be loaded instead of being treated as the current track.
  */
 export interface QueueItem {
   id: string
   priority?: boolean
   auto?: boolean
+  pending?: boolean
 }
 
 let navInFlight = false
@@ -389,7 +392,12 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     const { playbackQueue, playedIds } = state
     // Optimistic path hit: next()/previous() already reshuffled the
     // queue before calling setQueue. Nothing to do here.
-    if (playbackQueue[0]?.id === newId) return
+    if (playbackQueue[0]?.id === newId) {
+      if (playbackQueue[0].pending) {
+        set({ playbackQueue: [{ ...playbackQueue[0], pending: undefined }, ...playbackQueue.slice(1)] })
+      }
+      return
+    }
 
     // Track appears downstream in the queue — user skipped ahead
     // (or Apple autoplay jumped forward). Move everything between
@@ -425,6 +433,13 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     // search → play of something not in our context). Demote the old
     // head to played, install newId as the new head.
     const oldHead = playbackQueue[0]
+    if (oldHead?.pending) {
+      // Never played — it's still up next, not history.
+      set({
+        playbackQueue: [{ id: newId }, { ...oldHead, pending: undefined }, ...playbackQueue.slice(1)],
+      })
+      return
+    }
     set({
       playbackQueue: [{ id: newId }, ...playbackQueue.slice(1)],
       playedIds: oldHead ? [...playedIds, oldHead.id] : playedIds,
@@ -705,6 +720,9 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   play: async () => {
     try {
       const mk = getMusicKit()
+      // Songs were queued while nothing was playing: load the first one.
+      const head = get().playbackQueue[0]
+      if (head?.pending) await setQueueWithTimeout(mk, head.id, 6000)
       // Fade-in: start silent, ramp to the user's volume. Reads as
       // "smooth" instead of the hard attack MusicKit gives by default.
       const target = get().volume
@@ -738,6 +756,13 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       const state = get()
       const { playbackQueue, playedIds, originalPlaylist, repeat, shuffle, sourceArtists } = state
       const mk = getMusicKit()
+
+      // Head was queued while nothing was playing — it IS the next song.
+      if (playbackQueue[0]?.pending) {
+        await setQueueWithTimeout(mk, playbackQueue[0].id, 6000)
+        await mk.play().catch(() => {})
+        return
+      }
 
       if (playbackQueue.length > 1) {
         // Optimistic advance — mutate store BEFORE setQueue so a second
