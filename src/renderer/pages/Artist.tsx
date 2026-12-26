@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { Play, Shuffle, UserPlus, UserCheck } from 'lucide-react'
-import { getArtist, playSongs, playAlbum } from '../utils/musickit-api'
+import { getArtist, artistMapOf, playSongs, shufflePlay, playAlbum } from '../utils/musickit-api'
 import { TrackRow } from '../components/TrackRow'
 import { Artwork } from '../components/Artwork'
 import { MediaCard } from '../components/MediaCard'
@@ -41,15 +41,11 @@ export function Artist() {
   const playTop = () => {
     if (topSongs.length === 0) return
     setShuffle(false)
-    playSongs(topSongs.map((s) => s.id), 0).catch(console.error)
+    playSongs(topSongs.map((s) => s.id), 0, artistMapOf(topSongs)).catch(console.error)
   }
-  const shuffleTop = async () => {
+  const shuffleTop = () => {
     if (topSongs.length === 0) return
-    try {
-      setShuffle(true)
-      const startAt = Math.floor(Math.random() * topSongs.length)
-      await playSongs(topSongs.map((s) => s.id), startAt)
-    } catch (e) { console.error(e) }
+    shufflePlay(topSongs).catch(console.error)
   }
 
   return (
@@ -106,7 +102,7 @@ export function Artist() {
                 key={s.id}
                 index={i}
                 track={s}
-                onPlay={() => playSongs(topSongs.map((x) => x.id), i).catch(console.error)}
+                onPlay={() => playSongs(topSongs.map((x) => x.id), i, artistMapOf(topSongs)).catch(console.error)}
               />
             ))}
           </div>

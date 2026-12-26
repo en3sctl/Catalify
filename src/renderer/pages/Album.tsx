@@ -5,7 +5,7 @@ import {
   getAlbum,
   getLibraryAlbum,
   isLibraryId,
-  playSongs,
+  playSongs, shufflePlay,
 } from '../utils/musickit-api'
 import { Artwork } from '../components/Artwork'
 import { TrackRow } from '../components/TrackRow'
@@ -111,11 +111,7 @@ export function Album() {
             </button>
             <button
               onClick={() => {
-                // Shuffle = always shuffle, starting on a RANDOM track.
-                setShuffle(true)
-                const startAt =
-                  tracks.length > 0 ? Math.floor(Math.random() * tracks.length) : 0
-                playFromHere(startAt).catch(console.error)
+                shufflePlay(tracks).catch(console.error)
               }}
               className="flex items-center gap-2 px-5 py-2.5 rounded-full bg-white/[0.06] text-white hover:bg-white/[0.1] transition"
             >

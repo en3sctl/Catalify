@@ -28,6 +28,7 @@ import {
   playLibraryPlaylist,
   playMyMix,
   playPlaylist,
+  artistMapOf,
   playSongs,
 } from '../utils/musickit-api'
 import { toast } from '../store/toast'
@@ -223,7 +224,7 @@ function HomeBody({ data, loading }: { data: HomeData; loading: boolean }) {
                 index={i}
                 track={s}
                 onPlay={() =>
-                  playSongs(chartSongs.map((x: any) => x.id), i).catch(console.error)
+                  playSongs(chartSongs.map((x: any) => x.id), i, artistMapOf(chartSongs)).catch(console.error)
                 }
               />
             ))}
@@ -262,6 +263,7 @@ function HomeBody({ data, loading }: { data: HomeData; loading: boolean }) {
                       (x: any) => x.attributes?.playParams?.catalogId || x.id,
                     ),
                     i,
+                    artistMapOf(librarySongs),
                   ).catch(console.error)
                 }
               />

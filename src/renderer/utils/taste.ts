@@ -64,6 +64,13 @@ const MAX_LOG_ENTRIES = 4000
 let stats: TasteStats = { artists: {} }
 let playLog: PlayLogEntry[] = []
 let loaded = false
+// Songs bailed on early since launch — kept out of the Autoplay seeds.
+const skippedIds = new Set<string>()
+
+export function wasSkipped(id: string): boolean {
+  return skippedIds.has(id)
+}
+
 let persistTimer: number | null = null
 let logPersistTimer: number | null = null
 
@@ -110,7 +117,8 @@ function prune() {
 /**
  * Record how a listen ended. Call when the now-playing track changes (or
  * playback stops), with how far the *previous* track got. Updates both
- * the artist-affinity model and the raw play log for Stats.
+ * the artist-affinity model and the raw play log for Stats. Returns true
+ * when it counted as an early skip.
  */
 export function recordListenOutcome(listen: {
   id: string
@@ -118,7 +126,7 @@ export function recordListenOutcome(listen: {
   artistName?: string
   progressMs: number
   durationMs: number
-}): void {
+}): boolean {
   const { id, title, artistName, progressMs, durationMs } = listen
   // Log every listen ≥5s — Stats wants partials too (skip-rate metric).
   if (id && durationMs > 0 && progressMs >= 5_000) {
@@ -137,11 +145,14 @@ export function recordListenOutcome(listen: {
     }, 2000)
   }
 
-  if (!artistName || !durationMs || durationMs < 40_000) return
-  const key = artistName.trim()
-  if (!key) return
+  if (!durationMs || durationMs < 40_000) return false
+  const skipped = progressMs < SKIP_THRESHOLD_MS && progressMs < durationMs * 0.5
+  if (skipped) skippedIds.add(id)
+  else skippedIds.delete(id)
+  const key = artistName?.trim()
+  if (!key) return skipped
   const s = stats.artists[key] ?? { pos: 0, neg: 0, at: 0 }
-  if (progressMs < SKIP_THRESHOLD_MS && progressMs < durationMs * 0.5) {
+  if (skipped) {
     s.neg += 1
   } else if (progressMs >= durationMs * COMPLETE_RATIO) {
     s.pos += 1
@@ -153,6 +164,7 @@ export function recordListenOutcome(listen: {
   stats.artists[key] = s
   prune()
   persist()
+  return skipped
 }
 
 /** Net artist affinity, clamped to [-4, +4] so one artist can't dominate. */

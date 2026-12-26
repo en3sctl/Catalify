@@ -1,14 +1,18 @@
 import { create } from 'zustand'
 import {
   addToLibrary,
+  applyRepeatMode,
   favoriteArtist,
   getFavoriteArtists,
   getMusicKit,
-  getRadioContinuation,
+  getAutoplayTracks,
   loveSong,
+  playAppleAutoplay,
   unfavoriteArtist,
   unloveSong,
 } from '../utils/musickit-api'
+import { smartShuffle } from '../utils/shuffle'
+import { wasSkipped } from '../utils/taste'
 import { toast } from './toast'
 
 export interface NowPlayingItem {
@@ -30,45 +34,13 @@ export interface NowPlayingItem {
  * An entry in `playbackQueue`. `priority: true` marks a track the user
  * inserted via "Play Next" / "Add to Queue" — it survives shuffle toggles
  * (kept as a block right after the current track) and can't be wiped by
- * a re-shuffle of the source pool.
+ * a re-shuffle of the source pool. `auto: true` marks an Autoplay (∞)
+ * track; those always stay behind everything the user picked.
  */
 export interface QueueItem {
   id: string
   priority?: boolean
-}
-
-export function fisherYates<T>(arr: T[]): T[] {
-  const a = arr.slice()
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1))
-    ;[a[i], a[j]] = [a[j], a[i]]
-  }
-  return a
-}
-
-/**
- * Smart shuffle — Fisher–Yates first pass, then greedy spread so the same
- * artist doesn't stack two-in-a-row. Falls back to plain Fisher–Yates if
- * we don't have artist metadata for the pool (station / radio contexts).
- */
-export function smartShuffle(ids: string[], artistMap?: Record<string, string>): string[] {
-  const shuffled = fisherYates(ids)
-  if (!artistMap || ids.length < 4) return shuffled
-  const result: string[] = []
-  const pending = shuffled.slice()
-  while (pending.length > 0) {
-    const lastArtist = result.length > 0 ? artistMap[result[result.length - 1]] : undefined
-    const secondLastArtist = result.length > 1 ? artistMap[result[result.length - 2]] : undefined
-    let pickIdx = pending.findIndex((id) => {
-      const a = artistMap[id]
-      if (!a) return true
-      return a !== lastArtist && a !== secondLastArtist
-    })
-    if (pickIdx < 0) pickIdx = 0
-    result.push(pending[pickIdx])
-    pending.splice(pickIdx, 1)
-  }
-  return result
+  auto?: boolean
 }
 
 let navInFlight = false
@@ -78,15 +50,30 @@ const NAV_COOLDOWN_MS = 120
 // Guards the radio continuation refill so overlapping triggers (track
 // start + track end firing close together) can't double-fetch.
 let extendInFlight = false
+// Autoplay tracks surfaced in the current context. Outlives the queue
+// entries themselves so skips and Previous still know where a track came from.
+const autoplayIds = new Set<string>()
+let autoplaySkipStreak = 0
+// Where the current pass over the source starts inside `playedIds`
+// (moves forward each time repeat-all loops).
+let cycleStart = 0
+
+const queueItem = (id: string): QueueItem => (autoplayIds.has(id) ? { id, auto: true } : { id })
 // How many tracks should remain "up next" before we top the queue up with
 // a same-vibe radio continuation. Keeping a small buffer ahead means the
 // hand-off is seamless and we never hit genuine dead air at track-end.
 const QUEUE_REFILL_THRESHOLD = 2
+const AUTOPLAY_SEEDS = 5
 
 // Rolling play-history cap. In-session state (playedIds) resets on every
 // new context AND on app restart — this map persists across both and
 // feeds the taste scorer's soft recency penalty (utils/taste.ts).
 const RECENT_PLAYS_CAP = 600
+
+// Bottom of the pause/play fade. Not 0: Chromium treats a zero-volume player
+// as gone and removes it from the Windows media session, so pausing would
+// make Çatalify vanish from the taskbar.
+const FADE_FLOOR = 0.001
 
 /**
  * Linear volume ramp for the pause/play fade. ~16ms steps (one frame).
@@ -105,6 +92,8 @@ async function fadeVolume(mk: any, target: number, durationMs: number): Promise<
 }
 
 async function setQueueWithTimeout(mk: any, songId: string, timeoutMs = 5000): Promise<void> {
+  // Back on our own queue — MusicKit's autoplay must not race it.
+  try { if (mk.autoplayEnabled) mk.autoplayEnabled = false } catch {}
   await Promise.race([
     mk.setQueue({ song: songId }),
     new Promise<void>((_, reject) =>
@@ -225,10 +214,15 @@ interface PlayerState {
   /** Stamp a track as played-now in the persistent history (see recentPlays). */
   recordPlay: (id: string) => void
   /**
+   * React to how a track ended. Skipping an Autoplay track drops that artist
+   * from the rest of the Autoplay block; two in a row means the direction
+   * is wrong, so the block is thrown away and refetched.
+   */
+  noteListen: (id: string, skipped: boolean, artistName?: string) => void
+  /**
    * "Keep the flow going" — when the explicit queue is about to run dry,
-   * top it up with same-vibe songs seeded off the CURRENT track's artist
-   * (and similar artists). Replaces reliance on MusicKit's opaque autoplay,
-   * which intermittently played nothing and drifted to the wrong language.
+   * top it up with Autoplay tracks seeded off what the user has actually
+   * been listening to (see getAutoplayTracks).
    * Cheap no-op while enough tracks are still queued, while repeat is on,
    * or while a refill is already in flight.
    */
@@ -246,30 +240,38 @@ interface PlayerState {
 
 /**
  * Rebuild `playbackQueue` around a fixed current track, following the
- * shuffle flag. Priority entries (user-added) are preserved as a block
- * right after the current track.
+ * shuffle flag. Order: current → user-added → source → Autoplay.
+ * `playedIds` = already heard in this pass; shuffling never brings those
+ * back before the rest of the list has had its turn.
  */
 function buildQueue(opts: {
   originalPlaylist: string[]
   currentId: string | null
   shuffle: boolean
-  priorityItems: QueueItem[]
+  priorityItems?: QueueItem[]
+  autoItems?: QueueItem[]
+  playedIds?: string[]
   artistMap?: Record<string, string>
+  recentPlays?: Record<string, number>
 }): QueueItem[] {
-  const { originalPlaylist, currentId, shuffle, priorityItems, artistMap } = opts
+  const {
+    originalPlaylist, currentId, shuffle, artistMap, recentPlays,
+    priorityItems = [], autoItems = [], playedIds = [],
+  } = opts
   const head: QueueItem[] = currentId ? [{ id: currentId }] : []
   const priorityIds = new Set(priorityItems.map((p) => p.id))
-  const remaining = originalPlaylist.filter((id) => id !== currentId && !priorityIds.has(id))
-  const tail = shuffle
-    ? smartShuffle(remaining, artistMap)
-    : currentId
-      ? (() => {
-          const idx = originalPlaylist.indexOf(currentId)
-          if (idx < 0) return remaining
-          return originalPlaylist.slice(idx + 1).filter((id) => !priorityIds.has(id))
-        })()
-      : remaining
-  return [...head, ...priorityItems, ...tail.map((id) => ({ id }))]
+  const played = new Set(playedIds)
+  const idx = currentId ? originalPlaylist.indexOf(currentId) : -1
+  // In order and inside the source: carry on from the current position.
+  // Otherwise (shuffling, or on a track from outside the source): whatever
+  // hasn't been heard yet.
+  const tail = !shuffle && idx >= 0
+    ? originalPlaylist.slice(idx + 1).filter((id) => !priorityIds.has(id))
+    : originalPlaylist.filter((id) => id !== currentId && !priorityIds.has(id) && !played.has(id))
+  const ordered = shuffle
+    ? smartShuffle(tail, { artistMap, recentPlays, previousId: currentId })
+    : tail
+  return [...head, ...priorityItems, ...ordered.map((id) => ({ id })), ...autoItems]
 }
 
 export const usePlayer = create<PlayerState>((set, get) => ({
@@ -338,21 +340,27 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       currentId,
       shuffle: v,
       priorityItems,
+      autoItems: current.playbackQueue.slice(1).filter((it) => it.auto),
+      playedIds: current.playedIds.slice(cycleStart),
       artistMap: current.sourceArtists,
+      recentPlays: current.recentPlays,
     })
     set({ playbackQueue: nextQueue })
     window.bombo.store.set('shuffle', v)
   },
   setRepeat: (v) => {
     set({ repeat: v })
-    try {
-      const mk = getMusicKit()
-      const mode = (window as any).MusicKit?.PlayerRepeatMode
-      if (v === 'none') mk.repeatMode = mode?.none ?? 0
-      else if (v === 'one') mk.repeatMode = mode?.one ?? 1
-      else mk.repeatMode = mode?.all ?? 2
-    } catch {}
+    applyRepeatMode(v)
     window.bombo.store.set('repeat', v)
+    if (v === 'none') {
+      get().extendQueue().catch(() => {})
+    } else {
+      // Looping and Autoplay are mutually exclusive (same as Apple Music).
+      const q = get().playbackQueue
+      if (q.some((it, i) => i > 0 && it.auto)) {
+        set({ playbackQueue: q.filter((it, i) => i === 0 || !it.auto) })
+      }
+    }
   },
   seedQueue: (originalPlaylist, startId, artistMap) => {
     const shuffle = get().shuffle
@@ -360,15 +368,21 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       originalPlaylist,
       currentId: startId,
       shuffle,
-      priorityItems: [],
       artistMap,
+      recentPlays: get().recentPlays,
     })
+    autoplayIds.clear()
+    autoplaySkipStreak = 0
+    cycleStart = 0
     set({
       originalPlaylist,
       playbackQueue: queue,
       playedIds: [],
       sourceArtists: artistMap ?? {},
     })
+    // Playback starts before the queue is seeded, so the now-playing
+    // trigger was too early for this context. Fill short queues now.
+    get().extendQueue().catch(() => {})
   },
   advanceToTrack: (newId) => {
     const state = get()
@@ -397,7 +411,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       const reinsert = playedIds.slice(historyIdx + 1).reverse()
       const nextQueue: QueueItem[] = [
         { id: newId },
-        ...reinsert.map((id) => ({ id })),
+        ...reinsert.map(queueItem),
         ...playbackQueue,
       ]
       set({
@@ -445,46 +459,64 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     // Enough already queued ahead of the current track — nothing to do.
     const upNext = playbackQueue.length - 1
     if (upNext > QUEUE_REFILL_THRESHOLD) return
-    // Seed off whatever is playing right now. Library-only ids (i.xxx) can't
-    // seed a catalog station, so bail and let MusicKit autoplay cover them.
-    const seedId = playbackQueue[0]?.id ?? nowPlaying?.id ?? null
-    if (!seedId || /^i\./i.test(seedId)) return
+    const currentId = playbackQueue[0]?.id ?? nowPlaying?.id ?? null
+    if (!currentId || /^i\./i.test(currentId)) return
+
+    // Seed off the last few tracks the user let play, newest first, so one
+    // odd track can't drag the session somewhere else. Skipped ones don't count.
+    const seeds = [currentId]
+    for (let i = playedIds.length - 1; i >= 0 && seeds.length < AUTOPLAY_SEEDS; i--) {
+      const id = playedIds[i]
+      if (!seeds.includes(id) && !wasSkipped(id)) seeds.push(id)
+    }
+    if (seeds.length > 1 && wasSkipped(currentId)) seeds.shift()
 
     extendInFlight = true
+    let stale = false
     try {
-      // Hard exclusion is only THIS session's context (already queued /
-      // played / in the source list). Cross-session repeats are handled
-      // by the taste scorer's soft recency penalty instead of a ban, so
-      // a thin candidate pool degrades to "yesterday's songs" rather
-      // than falling through to MusicKit's blind autoplay.
-      const exclude = new Set<string>([
-        ...playbackQueue.map((it) => it.id),
-        ...playedIds,
-        ...originalPlaylist,
-      ])
-      const { ids, artistNames } = await getRadioContinuation(
-        seedId,
-        nowPlaying?.artistId,
-        exclude,
+      const { ids, artistNames } = await getAutoplayTracks(
+        seeds,
+        new Set<string>([...playbackQueue.map((it) => it.id), ...playedIds, ...originalPlaylist]),
         { likedIds, recentPlays },
       )
-      if (ids.length === 0) return
-      // Re-read state — the user may have changed tracks during the fetch.
       const cur = get()
-      const have = new Set(cur.playbackQueue.map((it) => it.id))
+      // The user started something else (or turned repeat on) mid-fetch.
+      stale = cur.originalPlaylist !== originalPlaylist
+      if (stale || cur.repeat !== 'none') return
+      const have = new Set([...cur.playbackQueue.map((it) => it.id), ...cur.playedIds])
       const fresh = ids.filter((id) => !have.has(id))
       if (fresh.length === 0) return
+      fresh.forEach((id) => autoplayIds.add(id))
       set({
-        playbackQueue: [...cur.playbackQueue, ...fresh.map((id) => ({ id }))],
-        // Extend the source pool too so shuffle/repeat rebuilds keep these.
-        originalPlaylist: [...cur.originalPlaylist, ...fresh],
+        playbackQueue: [...cur.playbackQueue, ...fresh.map(queueItem)],
         sourceArtists: { ...cur.sourceArtists, ...artistNames },
       })
     } catch (err) {
       console.warn('[extendQueue] failed', err)
     } finally {
       extendInFlight = false
+      if (stale) get().extendQueue().catch(() => {})
     }
+  },
+
+  noteListen: (id, skipped, artistName) => {
+    if (!autoplayIds.has(id)) return
+    if (!skipped) {
+      autoplaySkipStreak = 0
+      return
+    }
+    autoplaySkipStreak += 1
+    const { playbackQueue, sourceArtists } = get()
+    const dropAll = autoplaySkipStreak >= 2
+    const artist = artistName ?? sourceArtists[id]
+    if (dropAll) autoplaySkipStreak = 0
+    // Index 0 is the track being started — leave it alone. extendQueue
+    // runs once it's playing and refills.
+    set({
+      playbackQueue: playbackQueue.filter(
+        (it, i) => i === 0 || !it.auto || (!dropAll && (!artist || sourceArtists[it.id] !== artist)),
+      ),
+    })
   },
 
   setSleepTimer: (minutes) => {
@@ -676,7 +708,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       // Fade-in: start silent, ramp to the user's volume. Reads as
       // "smooth" instead of the hard attack MusicKit gives by default.
       const target = get().volume
-      mk.volume = 0
+      mk.volume = FADE_FLOOR
       await mk.play()
       await fadeVolume(mk, target, 220)
     } catch (e) { console.error(e) }
@@ -685,7 +717,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     try {
       const mk = getMusicKit()
       const prev = get().volume
-      await fadeVolume(mk, 0, 180)
+      await fadeVolume(mk, FADE_FLOOR, 180)
       await mk.pause()
       // Restore immediately post-pause so external play paths (media
       // keys, mini-player) that don't run our fade still get full volume.
@@ -722,17 +754,22 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         return
       }
 
-      // Single-item queue. If repeat=all and we have a source, loop
-      // back to the top by re-seeding from originalPlaylist.
-      if (playbackQueue.length === 1 && repeat === 'all' && originalPlaylist.length > 1) {
-        const head = originalPlaylist[0]
+      // End of the list with repeat=all: start another pass. Shuffled
+      // passes get a new order, and never reopen with the song that just ended.
+      if (playbackQueue.length === 1 && repeat === 'all' && originalPlaylist.length > 0) {
+        const lastId = playbackQueue[0].id
+        const others = originalPlaylist.filter((id) => id !== lastId)
+        const head = shuffle && others.length > 0
+          ? smartShuffle(others, { artistMap: sourceArtists, recentPlays: state.recentPlays, previousId: lastId })[0]
+          : originalPlaylist[0]
         const queue = buildQueue({
           originalPlaylist,
           currentId: head,
           shuffle,
-          priorityItems: [],
           artistMap: sourceArtists,
+          recentPlays: state.recentPlays,
         })
+        cycleStart = playedIds.length + 1
         set({
           playbackQueue: queue,
           playedIds: [...playedIds, playbackQueue[0].id],
@@ -742,8 +779,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         return
       }
 
-      // Single-item queue, no loop — try a same-vibe radio continuation
-      // seeded off the current track before deferring to MusicKit.
+      // Single-item queue, no loop — pull in Autoplay tracks.
       if (playbackQueue.length <= 1 && repeat === 'none') {
         await get().extendQueue()
         const q = get().playbackQueue
@@ -760,10 +796,10 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         }
       }
 
-      // Nothing queued — let MusicKit (station/autoplay) try.
-      if (typeof mk.skipToNextItem === 'function') {
-        await mk.skipToNextItem()
-      }
+      // Station: MusicKit owns the queue. Otherwise our Autoplay came back
+      // empty and MusicKit's own is the last resort.
+      if (originalPlaylist.length === 0) await mk.skipToNextItem()
+      else await playAppleAutoplay()
     } catch (e) {
       console.error('[next] failed', e)
     } finally {
@@ -785,7 +821,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       if (playedIds.length > 0) {
         const prevId = playedIds[playedIds.length - 1]
         set({
-          playbackQueue: [{ id: prevId }, ...playbackQueue],
+          playbackQueue: [queueItem(prevId), ...playbackQueue],
           playedIds: playedIds.slice(0, -1),
         })
         await setQueueWithTimeout(mk, prevId, 6000)

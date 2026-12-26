@@ -67,18 +67,11 @@ export function configureMusicKit(): Promise<MKInstance> {
     // Prefer standard bitrate first; some Electron/Widevine setups fail license
     // negotiation at higher variants and recover only after a manual downgrade.
     try { instance.bitrate = window.MusicKit.PlaybackBitrate?.STANDARD ?? 128 } catch {}
-    // Autoplay ON. After a single-song play ends, Apple streams related
-    // tracks (same as the Apple Music web player's Up Next auto-generated
-    // list). Multi-track lists still route through our client engine
-    // first — our `playbackStateDidChange` state=5/10 handler calls
-    // `usePlayer.next()` as long as `playbackQueue.length > 1`, so
-    // autoplay only kicks in when our queue is genuinely exhausted.
-    //
-    // NOTE: Apple's "related" algorithm can occasionally cluster by track
-    // title on obscure catalogue items (we saw this with "Gizli Gizli" —
-    // a Turkish folk title shared by many unrelated songs). That's an
-    // Apple-side data quality issue, not something we can fix here.
-    try { instance.autoplayEnabled = true } catch {}
+    // MusicKit's built-in autoplay stays OFF: its queue only ever holds one
+    // song, so it would start its own pick at every track end and race our
+    // queue. We ask the same Apple endpoint ourselves (getAutoplayTracks);
+    // playAppleAutoplay() turns this on as a last resort.
+    try { instance.autoplayEnabled = false } catch {}
     console.log(`[MusicKit] configured — initial storefront: ${instance.storefrontId}, authorized: ${instance.isAuthorized}`);
 
     // After auth, MusicKit updates storefrontId from the user's token.
@@ -760,13 +753,118 @@ export async function getPersonalMixCandidates(): Promise<
   }
 }
 
+const isRealGenre = (g: string) => !!g && g !== 'Music' && g !== 'Müzik'
+
 /**
- * Build a "keep the flow going" continuation pool of catalog song IDs
- * seeded from the CURRENTLY-PLAYING track, used by the player store to
- * extend the queue when the user's explicit list runs dry — instead of
- * leaving it to MusicKit's opaque `autoplayEnabled` (which intermittently
- * returns nothing → dead air, and seeds off the account's global, often
- * English-heavy taste → a Turkish song followed by random English ones).
+ * Tracks for the Autoplay (∞) part of the queue.
+ *
+ * Primary source is Apple's own Autoplay: the endpoint MusicKit calls when
+ * a queue runs out, i.e. Apple's real similarity model for this account.
+ * On top of its ranking we apply only what Apple can't know or gets wrong:
+ *   - genre match with the seeds first (it can drift from a Turkish song
+ *     to the account's dominant English taste),
+ *   - artists this user keeps skipping are out,
+ *   - max 3 songs per artist, never back to back,
+ *   - songs heard in the last hours go to the back.
+ * If that leaves too little, getRadioContinuation() fills up the rest.
+ */
+export async function getAutoplayTracks(
+  seedIds: string[],
+  exclude: Set<string>,
+  ctx: import('./taste').CandidateContext,
+  limit = 20,
+): Promise<{ ids: string[]; artistNames: Record<string, string> }> {
+  const { artistAffinity } = await import('./taste')
+  const { spreadByArtist } = await import('./shuffle')
+  const { usePlayer } = await import('../store/player')
+  const { allowExplicit } = usePlayer.getState()
+  const RECENT_MS = 6 * 60 * 60 * 1000
+  const MAX_PER_ARTIST = 3
+  const ENOUGH = 10
+
+  const [apple, seedSongs] = await Promise.all([
+    fetchAppleAutoplay(seedIds, 40),
+    getCatalogSongsByIds(seedIds).catch(() => [] as any[]),
+  ])
+  const seedGenres = new Set<string>(
+    seedSongs.flatMap((s: any) => s?.attributes?.genreNames ?? []).filter(isRealGenre),
+  )
+
+  const artistNames: Record<string, string> = {}
+  const perArtist: Record<string, number> = {}
+  const onGenre: string[] = []
+  const offGenre: string[] = []
+  const recent: string[] = []
+  const seen = new Set(exclude)
+  for (const t of apple) {
+    const attrs = t?.attributes ?? {}
+    const id = String(attrs.playParams?.catalogId ?? t?.id ?? '')
+    const artist: string = attrs.artistName ?? ''
+    if (!id || /^i\./i.test(id) || seen.has(id)) continue
+    if (!allowExplicit && attrs.contentRating === 'explicit') continue
+    if (artistAffinity(artist) <= -3) continue
+    if (artist && (perArtist[artist] ?? 0) >= MAX_PER_ARTIST) continue
+    seen.add(id)
+    perArtist[artist] = (perArtist[artist] ?? 0) + 1
+    if (artist) artistNames[id] = artist
+    const genres: string[] = (attrs.genreNames ?? []).filter(isRealGenre)
+    const matches = !seedGenres.size || !genres.length || genres.some((g) => seedGenres.has(g))
+    if (Date.now() - (ctx.recentPlays[id] ?? 0) < RECENT_MS) recent.push(id)
+    else (matches ? onGenre : offGenre).push(id)
+  }
+
+  const picked = onGenre.slice(0, limit)
+  if (picked.length < ENOUGH) {
+    const pool = await getRadioContinuation(seedIds[0], undefined, seen, ctx, ENOUGH - picked.length)
+    picked.push(...pool.ids)
+    Object.assign(artistNames, pool.artistNames)
+  }
+  if (picked.length < ENOUGH) {
+    picked.push(...[...offGenre, ...recent].slice(0, ENOUGH - picked.length))
+  }
+
+  // Keep Apple's ranking roughly intact: only shuffle inside small blocks.
+  const BLOCK = 8
+  const ids: string[] = []
+  for (let i = 0; i < picked.length; i += BLOCK) {
+    const prev = ids[ids.length - 1] ?? null
+    ids.push(...spreadByArtist(picked.slice(i, i + BLOCK), artistNames, prev))
+  }
+  return { ids, artistNames }
+}
+
+/** Raw songs from Apple's Autoplay for these seeds. [] when unavailable. */
+async function fetchAppleAutoplay(seedIds: string[], limit: number): Promise<any[]> {
+  try {
+    const res = await getMusicKit().api.music(
+      '/v1/me/stations/continuous',
+      { 'limit[results:tracks]': limit, with: 'tracks' },
+      {
+        fetchOptions: {
+          method: 'POST',
+          body: JSON.stringify({ data: seedIds.map((id) => ({ id, type: 'songs' })) }),
+        },
+      },
+    )
+    const tracks = res?.data?.results?.tracks
+    return Array.isArray(tracks) ? tracks : tracks?.data ?? []
+  } catch (err: any) {
+    console.warn('[autoplay] Apple endpoint unavailable', err?.message || err)
+    return []
+  }
+}
+
+/** Last resort at the end of the queue: let MusicKit pick and play. */
+export async function playAppleAutoplay(): Promise<void> {
+  const mk = getMusicKit()
+  mk.autoplayEnabled = true
+  await wait(1500) // it fetches the tracks in the background
+  await mk.skipToNextItem()
+}
+
+/**
+ * Backup Autoplay pool (see getAutoplayTracks), built from the seed
+ * track's artist, similar artists and the user's personal mixes.
  *
  * Relevance + language coherence come from seeding off the track's own
  * artist plus Apple's "similar artists" for that artist: a Turkish song
@@ -800,9 +898,7 @@ export async function getRadioContinuation(
         })
         const song = sres.data?.data?.[0]
         if (!artistId) artistId = song?.relationships?.artists?.data?.[0]?.id
-        seedGenres = (song?.attributes?.genreNames ?? []).filter(
-          (g: string) => g && g !== 'Music' && g !== 'Müzik',
-        )
+        seedGenres = (song?.attributes?.genreNames ?? []).filter(isRealGenre)
       } catch {}
     }
     if (!artistId) return empty
@@ -1110,6 +1206,18 @@ async function wait(ms: number) {
 }
 
 /**
+ * MusicKit only gets to handle repeat-ONE. Its queue holds a single song,
+ * so telling it "repeat all" makes it loop that song; looping the whole
+ * list is `usePlayer.next()`'s job.
+ */
+export function applyRepeatMode(repeat: 'none' | 'one' | 'all') {
+  try {
+    const modes = (window as any).MusicKit?.PlayerRepeatMode
+    getMusicKit().repeatMode = repeat === 'one' ? modes?.one ?? 1 : modes?.none ?? 0
+  } catch {}
+}
+
+/**
  * Re-apply the user's repeat preference after a setQueue (MusicKit JS
  * resets it on some builds). Shuffle stays off on MusicKit permanently
  * — the client owns sequencing via `playbackQueue`.
@@ -1117,13 +1225,8 @@ async function wait(ms: number) {
 async function reapplyPlaybackModes() {
   try {
     const mk = getMusicKit()
-    const MK = (window as any).MusicKit
     const { usePlayer } = await import('../store/player')
-    const { repeat } = usePlayer.getState()
-    const rMode = MK?.PlayerRepeatMode
-    if (repeat === 'none') mk.repeatMode = rMode?.none ?? 0
-    else if (repeat === 'one') mk.repeatMode = rMode?.one ?? 1
-    else mk.repeatMode = rMode?.all ?? 2
+    applyRepeatMode(usePlayer.getState().repeat)
     mk.shuffleMode = 0
   } catch {}
 }
@@ -1366,6 +1469,7 @@ export async function playSongs(
     : playableOriginal[0]
 
   const mk = getMusicKit()
+  try { mk.autoplayEnabled = false } catch {}
   await runPlaybackAction({
     label: 'playSongs',
     primary: async () => {
@@ -1380,6 +1484,35 @@ export async function playSongs(
     },
   })
   await seedClientQueue(playableOriginal, clickedId, artistMap)
+}
+
+/** id → artist name for a list of Apple song resources (see `playSongs`). */
+export function artistMapOf(tracks: any[]): Record<string, string> {
+  const map: Record<string, string> = {}
+  for (const t of tracks) {
+    const id = String(t?.attributes?.playParams?.catalogId || t?.id || '')
+    if (id && t?.attributes?.artistName) map[id] = t.attributes.artistName
+  }
+  return map
+}
+
+/**
+ * "Shuffle" button: turn shuffle on and open with a random track — one the
+ * user hasn't just heard. `tracks` are Apple song resources.
+ */
+export async function shufflePlay(tracks: any[]): Promise<void> {
+  const { usePlayer } = await import('../store/player')
+  const { smartShuffle } = await import('./shuffle')
+  const artistMap = artistMapOf(tracks)
+  const ids = tracks
+    .map((t) => String(t?.attributes?.playParams?.catalogId || t?.id || ''))
+    .filter((id) => id && !/^i\./i.test(id))
+  const { setShuffle, recentPlays } = usePlayer.getState()
+  setShuffle(true)
+  // Nothing streamable: playSongs explains why.
+  if (ids.length === 0) return playSongs(tracks.map((t) => t?.id))
+  const first = smartShuffle(ids, { artistMap, recentPlays })[0]
+  await playSongs(ids, ids.indexOf(first), artistMap)
 }
 
 /**
@@ -1504,8 +1637,11 @@ export async function queuePlayLater(songId: string): Promise<void> {
     const cur = usePlayer.getState().playbackQueue
     const head = cur[0]
     const tail = cur.slice(1).filter((it) => it.id !== songId)
+    // "Play last" means after the user's own list, not after Autoplay.
+    const autoAt = tail.findIndex((it) => it.auto)
+    const cut = autoAt < 0 ? tail.length : autoAt
     const nextQueue = head
-      ? [head, ...tail, { id: songId, priority: true }]
+      ? [head, ...tail.slice(0, cut), { id: songId, priority: true }, ...tail.slice(cut)]
       : [{ id: songId, priority: true }]
     usePlayer.setState({ playbackQueue: nextQueue })
   } catch (err) {

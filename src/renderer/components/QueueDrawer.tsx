@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion, Reorder, useDragControls } from 'framer-motion'
 import { useLocation } from 'react-router-dom'
-import { GripVertical, ListMusic, Pin, X } from 'lucide-react'
+import { GripVertical, Infinity as InfinityIcon, ListMusic, Pin, X } from 'lucide-react'
 import { getCatalogSongsByIds, getMusicKit } from '../utils/musickit-api'
 import { artworkUrl } from '../utils/format'
 import { usePlayer, QueueItem } from '../store/player'
@@ -14,6 +14,7 @@ interface QueueItemModel {
   artist: string
   artwork: string
   priority: boolean
+  auto: boolean
 }
 
 /**
@@ -84,6 +85,7 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
       artist: attrs.artistName ?? '',
       artwork: artworkUrl(attrs.artwork?.url, 120) ?? '',
       priority: !!it.priority,
+      auto: !!it.auto,
     }
   }
 
@@ -309,6 +311,14 @@ function QueueRow({
             title={t('addedManually')}
           >
             <Pin size={9} />
+          </div>
+        )}
+        {item.auto && (
+          <div
+            className="absolute -top-1 -right-1 bg-obsidian-700 text-white/80 rounded-full p-[3px] shadow"
+            title={t('addedByAutoplay')}
+          >
+            <InfinityIcon size={9} />
           </div>
         )}
       </div>

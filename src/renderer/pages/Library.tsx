@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Plus, RefreshCw, Search as SearchIcon, X } from 'lucide-react'
-import { getLibraryAlbums, getLibraryPlaylists, getLibrarySongs, playSongs } from '../utils/musickit-api'
+import { getLibraryAlbums, getLibraryPlaylists, getLibrarySongs, artistMapOf, playSongs } from '../utils/musickit-api'
 import { Artwork } from '../components/Artwork'
 import { TrackRow } from '../components/TrackRow'
 import { artworkUrl, clsx } from '../utils/format'
@@ -265,6 +265,7 @@ export function Library() {
                   playSongs(
                     filtered.map((x: any) => x.attributes?.playParams?.catalogId || x.id),
                     i,
+                    artistMapOf(filtered),
                   ).catch(console.error)
                 }
               />

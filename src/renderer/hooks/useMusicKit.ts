@@ -1,9 +1,10 @@
 import { useEffect } from 'react'
-import { configureMusicKit, getMusicKit, friendlyPlaybackError } from '../utils/musickit-api'
+import { applyRepeatMode, configureMusicKit, friendlyPlaybackError } from '../utils/musickit-api'
 import { usePlayer, NowPlayingItem } from '../store/player'
 import { artworkUrl } from '../utils/format'
 import { toast } from '../store/toast'
 import { diagnoseDRM } from '../utils/drm-check'
+import { installMediaSession } from '../utils/media-session'
 import { loadTasteStats, recordListenOutcome } from '../utils/taste'
 
 function toNowPlaying(item: any): NowPlayingItem | null {
@@ -49,6 +50,7 @@ export function useMusicKit() {
         // Fire DRM diagnostic early — if Widevine is missing, user will see a toast
         diagnoseDRM({ silentOnSuccess: true }).catch(() => {})
 
+        installMediaSession()
         const mk = await configureMusicKit()
         if (!mounted) return
 
@@ -74,7 +76,7 @@ export function useMusicKit() {
         // so it doesn't second-guess the order we hand to setQueue.
         try { mk.shuffleMode = 0 } catch {}
         if (repeat) {
-          mk.repeatMode = repeat === 'none' ? 0 : repeat === 'one' ? 1 : 2
+          applyRepeatMode(repeat)
           usePlayer.setState({ repeat })
         }
 
@@ -99,7 +101,8 @@ export function useMusicKit() {
           const item = mk.nowPlayingItem
           const newNp = toNowPlaying(item)
           if (lastListen && lastListen.id !== newNp?.id) {
-            recordListenOutcome({ ...lastListen, progressMs: lastProgressMs })
+            const skipped = recordListenOutcome({ ...lastListen, progressMs: lastProgressMs })
+            usePlayer.getState().noteListen(lastListen.id, skipped, lastListen.artistName)
           }
           if (newNp?.id !== lastListen?.id) {
             lastListen = newNp
@@ -117,9 +120,8 @@ export function useMusicKit() {
           }
           usePlayer.getState().setNowPlaying(newNp)
           usePlayer.getState().setDuration(item?.attributes?.durationInMillis ?? 0)
-          // Proactively top the queue up with same-vibe songs seeded off
-          // THIS track, so when the explicit list runs out the hand-off is
-          // seamless (no dead air) and stays in the right language/genre.
+          // Top the queue up with Autoplay tracks ahead of time, so the
+          // hand-off is seamless when the user's own list runs out.
           if (newNp?.id) {
             usePlayer.getState().extendQueue().catch(() => {})
           }
@@ -131,25 +133,15 @@ export function useMusicKit() {
           usePlayer.getState().setBuffering(state === 1 || state === 8)
           // Track finished naturally. Under our single-song queue
           // architecture MusicKit won't auto-advance (the queue literally
-          // has one item), so we drive the hand-off from here when our
-          // client queue has something after the current head. Otherwise
-          // let MusicKit's autoplay extend the session.
+          // has one item), so we drive the hand-off from here.
           if (state === 5 || state === 10) {
             const st = usePlayer.getState()
-            if (st.playbackQueue.length > 1) {
-              st.next().catch((err) => console.error('[auto-advance]', err))
-            } else {
-              // Queue exhausted — try a radio continuation seeded off this
-              // track, then advance into it. If that turns up nothing,
-              // MusicKit's own autoplayEnabled is the final safety net.
-              st.extendQueue()
-                .then(() => {
-                  if (usePlayer.getState().playbackQueue.length > 1) {
-                    usePlayer.getState().next().catch((err) => console.error('[auto-advance]', err))
-                  }
-                })
-                .catch((err) => console.error('[auto-advance]', err))
-            }
+            // MusicKit restarts the song itself on repeat-one.
+            if (st.repeat === 'one') return
+            // Station with nothing queued by the user — MusicKit advances it.
+            if (st.originalPlaylist.length === 0 && st.playbackQueue.length <= 1) return
+            // next() also covers repeat-all loops and running into Autoplay.
+            st.next().catch((err) => console.error('[auto-advance]', err))
           }
         }
         const onPlaybackTimeChange = ({ currentPlaybackTime }: { currentPlaybackTime: number }) => {

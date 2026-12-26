@@ -31,6 +31,7 @@ const en = {
   queueEmpty: 'Queue is empty.',
   moreInQueue: '+{n} more in queue',
   addedManually: 'Added to queue manually',
+  addedByAutoplay: 'Added by Autoplay — similar songs',
   dragToReorder: 'Drag to reorder',
   remove: 'Remove',
 
@@ -178,6 +179,7 @@ const tr: Record<TKey, string> = {
   queueEmpty: 'Kuyruk boş.',
   moreInQueue: 'Kuyrukta +{n} şarkı daha',
   addedManually: 'Kuyruğa elle eklendi',
+  addedByAutoplay: 'Otomatik çalma ekledi (benzer şarkı)',
   dragToReorder: 'Sürükleyip sırala',
   remove: 'Kaldır',
 

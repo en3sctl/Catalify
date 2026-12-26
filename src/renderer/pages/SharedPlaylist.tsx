@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { Play, Shuffle } from 'lucide-react'
 import { SharedPlaylist as SP, getUserPlaylists } from '../utils/social-api'
-import { getCatalogSongsByIds, playSongs } from '../utils/musickit-api'
+import { getCatalogSongsByIds, artistMapOf, playSongs, shufflePlay } from '../utils/musickit-api'
 import { Artwork } from '../components/Artwork'
 import { TrackRow } from '../components/TrackRow'
 import { artworkUrl } from '../utils/format'
@@ -42,7 +42,7 @@ export function SharedPlaylist() {
   const artLarge = artworkUrl(pl.artUrl ?? undefined, 600)
   const playFrom = (startAt = 0) => {
     const ids = tracks.map((t) => t?.attributes?.playParams?.catalogId || t.id).filter(Boolean)
-    if (ids.length > 0) playSongs(ids, startAt).catch(console.error)
+    if (ids.length > 0) playSongs(ids, startAt, artistMapOf(tracks)).catch(console.error)
   }
 
   return (
@@ -72,8 +72,7 @@ export function SharedPlaylist() {
             </button>
             <button
               onClick={() => {
-                setShuffle(true)
-                playFrom(tracks.length > 0 ? Math.floor(Math.random() * tracks.length) : 0)
+                shufflePlay(tracks).catch(console.error)
               }}
               className="flex items-center gap-2 px-5 py-2.5 rounded-full bg-white/[0.06] text-white hover:bg-white/[0.1] transition"
             >

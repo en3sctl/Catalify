@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Heart, Play, Shuffle } from 'lucide-react'
 import { usePlayer } from '../store/player'
-import { getCatalogSongsByIds, playSongs } from '../utils/musickit-api'
+import { getCatalogSongsByIds, artistMapOf, playSongs, shufflePlay } from '../utils/musickit-api'
 import { TrackRow } from '../components/TrackRow'
 import { useExplicitFilter } from '../utils/explicit'
 
@@ -25,15 +25,11 @@ export function Liked() {
   const playAll = () => {
     if (tracks.length === 0) return
     setShuffle(false)
-    playSongs(tracks.map((t) => t.id), 0).catch(console.error)
+    playSongs(tracks.map((t) => t.id), 0, artistMapOf(tracks)).catch(console.error)
   }
-  const shuffleAll = async () => {
+  const shuffleAll = () => {
     if (tracks.length === 0) return
-    try {
-      setShuffle(true)
-      const startAt = Math.floor(Math.random() * tracks.length)
-      await playSongs(tracks.map((t) => t.id), startAt)
-    } catch (e) { console.error(e) }
+    shufflePlay(tracks).catch(console.error)
   }
 
   return (
@@ -85,7 +81,7 @@ export function Liked() {
             key={t.id}
             index={i}
             track={t}
-            onPlay={() => playSongs(tracks.map((x) => x.id), i).catch(console.error)}
+            onPlay={() => playSongs(tracks.map((x) => x.id), i, artistMapOf(tracks)).catch(console.error)}
           />
         ))}
       </div>
